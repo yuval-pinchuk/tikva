@@ -3,6 +3,7 @@ const {
   DisconnectReason,
   Browsers,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   isJidGroup
 } = require('@whiskeysockets/baileys')
 const { Boom } = require('@hapi/boom')
@@ -16,6 +17,8 @@ const logger = pino({ level: 'silent' })
 let sock = null
 let latestQr = null
 let connected = false
+let cachedWaVersion = null
+let cachedWaVersionAt = 0
 let resolvedGroupJid = process.env.GROUP_JID || null
 let resetInFlight = false
 const sentByBot = new Set()
@@ -203,9 +206,36 @@ async function handleIncoming(msg) {
   }
 }
 
+async function resolveWaVersion() {
+  const freshForMs = 10 * 60 * 1000
+  if (cachedWaVersion && Date.now() - cachedWaVersionAt < freshForMs) {
+    return cachedWaVersion
+  }
+
+  // fetchLatestBaileysVersion() reads a GitHub constant that lags behind
+  // WhatsApp. A stale revision is rejected with 405 before any QR is sent.
+  // fetchLatestWaWebVersion() does not throw on failure: isLatest is false
+  // and version falls back to that same stale constant.
+  const live = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(8000) })
+  if (live.isLatest) {
+    cachedWaVersion = live.version
+    cachedWaVersionAt = Date.now()
+    console.log('Using live WhatsApp Web version', live.version.join('.'))
+    return live.version
+  }
+
+  console.warn(
+    'Live WhatsApp Web version unavailable; falling back to Baileys version',
+    live.error?.message || live.error || ''
+  )
+  const bundled = await fetchLatestBaileysVersion()
+  console.log('Using Baileys version', bundled.version.join('.'))
+  return bundled.version
+}
+
 async function startWhatsApp() {
   const { state, saveCreds } = await useMongoAuthState()
-  const { version } = await fetchLatestBaileysVersion()
+  const version = await resolveWaVersion()
 
   sock = makeWASocket({
     version,
@@ -240,6 +270,12 @@ async function startWhatsApp() {
       const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode
       const loggedOut = statusCode === DisconnectReason.loggedOut
       console.log('WhatsApp disconnected', { statusCode, loggedOut })
+      if (statusCode === 405) {
+        cachedWaVersion = null
+        console.error(
+          'WhatsApp rejected this client (405) before a QR could be issued. The advertised Web version is too old.'
+        )
+      }
 
       if (resetInFlight) {
         return
