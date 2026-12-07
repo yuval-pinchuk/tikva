@@ -20,14 +20,31 @@ function suggestionText(query, suggestion) {
   return `לא מצאתי "${query}". התכוונת ל"${suggestion}"? כן/לא`
 }
 
+function normalizeCommand(text) {
+  return String(text || '')
+    .replace(/[\u200E\u200F\u202A-\u202E]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function isYesResponse(text) {
+  const normalized = normalizeCommand(text).replace(/[.,!?\u05F4\u05F3]/g, '')
+  return normalized === 'כן' || normalized === '✅' || normalized === 'yes'
+}
+
+function isNoResponse(text) {
+  const normalized = normalizeCommand(text).replace(/[.,!?\u05F4\u05F3]/g, '')
+  return normalized === 'לא' || normalized === '❌' || normalized === 'no'
+}
+
 async function handleMessage(sender, text) {
-  const trimmed = String(text || '').trim()
+  const trimmed = normalizeCommand(text)
   if (!trimmed) return null
 
   const pendingCurrent = await pending.peekCurrent(sender)
 
-  if (pendingCurrent && (trimmed === 'כן' || trimmed === 'לא')) {
-    return handleConfirmation(sender, trimmed === 'כן')
+  if (pendingCurrent && (isYesResponse(trimmed) || isNoResponse(trimmed))) {
+    return handleConfirmation(sender, isYesResponse(trimmed))
   }
 
   if (trimmed === '?') {
@@ -49,11 +66,23 @@ async function handleMessage(sender, text) {
   const toAdd = splitItems(trimmed)
   if (!toAdd.length) return null
 
-  const { added, items } = await grocery.addItems(toAdd)
-  if (!added.length) {
-    return `כבר ברשימה.\n\n${formatList(items)}`
+  const { added, items, errors } = await grocery.addItems(toAdd)
+  const lines = []
+  
+  if (errors && errors.length) {
+    lines.push(`⚠️ ${errors.join('. ')}`)
   }
-  return `נוסף: ${added.join(', ')}\n\n${formatList(items)}`
+  
+  if (!added.length) {
+    lines.push('כבר ברשימה.')
+  } else {
+    lines.push(`נוסף: ${added.join(', ')}`)
+  }
+  
+  lines.push('')
+  lines.push(formatList(items))
+  
+  return lines.join('\n')
 }
 
 async function handleConfirmation(sender, yes) {
