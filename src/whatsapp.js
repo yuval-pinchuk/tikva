@@ -4,7 +4,8 @@ const {
   Browsers,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
-  isJidGroup
+  isJidGroup,
+  normalizeMessageContent
 } = require('@whiskeysockets/baileys')
 const { Boom } = require('@hapi/boom')
 const pino = require('pino')
@@ -23,6 +24,7 @@ let resolvedGroupJid = process.env.GROUP_JID || null
 let resetInFlight = false
 const sentByBot = new Set()
 const groupMetaCache = new Map()
+const GROUP_CACHE_TTL_MS = 5 * 60 * 1000
 
 function getAllowedNumbers() {
   return new Set(
@@ -40,13 +42,25 @@ function digitsFromJid(jid) {
 
 function extractText(message) {
   if (!message) return null
+  
+  const normalized = normalizeMessageContent(message)
+  if (!normalized) return null
+  
   return (
-    message.conversation ||
-    message.extendedTextMessage?.text ||
-    message.ephemeralMessage?.message?.conversation ||
-    message.ephemeralMessage?.message?.extendedTextMessage?.text ||
-    message.viewOnceMessage?.message?.conversation ||
-    message.viewOnceMessageV2?.message?.conversation ||
+    normalized.conversation ||
+    normalized.extendedTextMessage?.text ||
+    normalized.imageMessage?.caption ||
+    normalized.videoMessage?.caption ||
+    normalized.ephemeralMessage?.message?.conversation ||
+    normalized.ephemeralMessage?.message?.extendedTextMessage?.text ||
+    normalized.ephemeralMessage?.message?.imageMessage?.caption ||
+    normalized.ephemeralMessage?.message?.videoMessage?.caption ||
+    normalized.viewOnceMessage?.message?.conversation ||
+    normalized.viewOnceMessage?.message?.imageMessage?.caption ||
+    normalized.viewOnceMessage?.message?.videoMessage?.caption ||
+    normalized.viewOnceMessageV2?.message?.conversation ||
+    normalized.viewOnceMessageV2?.message?.imageMessage?.caption ||
+    normalized.viewOnceMessageV2?.message?.videoMessage?.caption ||
     null
   )
 }
@@ -89,6 +103,14 @@ async function resetSession() {
     await startWhatsApp()
     console.log('Session reset — open /qr to scan')
     return { ok: true, message: 'Session cleared. Open /qr to scan.' }
+  } catch (err) {
+    console.error('Session reset failed:', err)
+    try {
+      await startWhatsApp()
+    } catch (restartErr) {
+      console.error('Failed to restart WhatsApp after reset error:', restartErr)
+    }
+    throw err
   } finally {
     resetInFlight = false
   }
@@ -114,14 +136,20 @@ async function matchesTargetGroup(jid) {
   }
 
   const groupName = (process.env.GROUP_NAME || 'קניות').trim()
-  let meta = groupMetaCache.get(jid)
-  if (!meta) {
+  const cached = groupMetaCache.get(jid)
+  let meta = cached?.meta
+  
+  if (!meta || !cached.fetchedAt || Date.now() - cached.fetchedAt > GROUP_CACHE_TTL_MS) {
     try {
       meta = await sock.groupMetadata(jid)
-      groupMetaCache.set(jid, meta)
+      groupMetaCache.set(jid, { meta, fetchedAt: Date.now() })
     } catch (err) {
       console.warn('Failed to fetch group metadata', jid, err.message)
-      return false
+      if (meta) {
+        console.warn('Using stale cached metadata for', jid)
+      } else {
+        return false
+      }
     }
   }
 
@@ -145,7 +173,7 @@ function numberMatchesAllowlist(digits, allowed) {
 
 function senderCandidates(msg) {
   // Prefer PN JIDs (participantAlt) over LID JIDs when WhatsApp uses linked IDs
-  return [
+  const candidates = [
     msg.key.participantAlt,
     msg.key.remoteJidAlt,
     msg.key.participant,
@@ -153,6 +181,13 @@ function senderCandidates(msg) {
     msg.key.fromMe ? sock?.user?.id : null,
     msg.key.fromMe ? sock?.user?.lid : null
   ].filter(Boolean)
+  
+  const phoneNumberJids = candidates.filter(c => !String(c).includes(':lid'))
+  if (phoneNumberJids.length > 0) {
+    return phoneNumberJids
+  }
+  
+  return candidates
 }
 
 function isAllowedSender(msg) {
@@ -202,7 +237,11 @@ async function handleIncoming(msg) {
     }
   } catch (err) {
     console.error('Command handling failed', err)
-    await sendReply(jid, 'אירעה שגיאה. נסו שוב.')
+    try {
+      await sendReply(jid, 'אירעה שגיאה. נסו שוב.')
+    } catch (replyErr) {
+      console.error('Failed to send error reply:', replyErr)
+    }
   }
 }
 
@@ -282,14 +321,24 @@ async function startWhatsApp() {
       }
 
       if (!loggedOut) {
-        setTimeout(() => {
-          startWhatsApp().catch((err) => console.error('Reconnect failed', err))
+        console.log('Reconnecting in 2s...')
+        setTimeout(async () => {
+          try {
+            await endSocketQuietly()
+            await startWhatsApp()
+          } catch (err) {
+            console.error('Reconnect failed', err)
+          }
         }, 2000)
       } else {
         latestQr = null
         console.log('Logged out — clearing auth and starting fresh QR flow')
-        setTimeout(() => {
-          resetSession().catch((err) => console.error('Logout reset failed', err))
+        setTimeout(async () => {
+          try {
+            await resetSession()
+          } catch (err) {
+            console.error('Logout reset failed', err)
+          }
         }, 500)
       }
     }

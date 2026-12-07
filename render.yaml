@@ -15,3 +15,7 @@ services:
         sync: false
       - key: GROUP_NAME
         value: קניות
+      - key: QR_ACCESS_SECRET
+        sync: false
+      - key: SESSION_RESET_SECRET
+        sync: false
